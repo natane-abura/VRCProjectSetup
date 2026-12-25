@@ -1,0 +1,12 @@
+{
+  "formatVersion": 1,
+  "projectName": "サンプルプロジェクト",
+  "github": {
+    "owner": "example",
+    "repository": "SampleWorld",
+    "branch": "main"
+  },
+  "unityVersion": "2022.3.0f1",
+  "useGitLfs": false,
+  "useVcc": true
+}

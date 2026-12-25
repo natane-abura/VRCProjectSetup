@@ -1,0 +1,23 @@
+# Do not commit invitation files, local builds, packages or credentials.
+out/
+bin/
+obj/
+.vs/
+*.user
+*.zip
+*.exe
+*.dll
+*.pdb
+*.vrcsetup
+!sample/Example.vrcsetup
+*.json
+*.key
+*.pfx
+*.p12
+*.pem
+*.cer
+*.pub
+*.log
+*.tmp
+.env*
+.ssh/

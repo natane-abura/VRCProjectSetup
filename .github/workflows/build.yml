@@ -1,0 +1,38 @@
+name: Windows build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check public source
+        shell: pwsh
+        run: ./Verify.ps1
+      - name: Build and run offline tests
+        shell: pwsh
+        run: ./Build.ps1 -Test
+      - name: Check executable and digest
+        shell: pwsh
+        run: ./Verify.ps1 -Binary
+      - name: Store only the unsigned program
+        if: github.event_name != 'pull_request'
+        id: unsigned
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VRCProjectSetup-unsigned
+          path: out/VRCProjectSetup.exe
+          if-no-files-found: error
+          retention-days: 14
