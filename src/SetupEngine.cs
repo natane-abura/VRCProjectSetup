@@ -261,7 +261,7 @@ namespace VRCProjectSetup
         static string ShellQuote(string value) => "'" + value.Replace('\\', '/').Replace("'", "'\\''") + "'";
         internal static string[] SshArgs(string key) => new[] {
             "-F", "none", "-i", key.Replace('\\','/'), "-o", "IdentitiesOnly=yes",
-            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
+            "-o", "HostName=github.com", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
             "-o", "UserKnownHostsFile=\"" + Hosts.Replace('\\','/') + "\"", "-o", "GlobalKnownHostsFile=none",
             "-o", "ConnectTimeout=12" };
         internal static string SshCommand(string ssh, string key) =>
@@ -279,6 +279,10 @@ namespace VRCProjectSetup
             };
             foreach (string key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GIT_INDEX_FILE" })
                 start.EnvironmentVariables.Remove(key);
+#if !SETUP_TEST
+            if (arguments.Contains("clone") || arguments.Contains("ls-remote"))
+                start.EnvironmentVariables["GIT_ALLOW_PROTOCOL"] = "ssh";
+#endif
             start.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
             start.EnvironmentVariables["LC_ALL"] = "C";
             using (var p = Process.Start(start))
@@ -374,8 +378,32 @@ namespace VRCProjectSetup
                 throw new Exception("接続先は @" + actual + " です。手順 1 のアカウントと手順 3 の鍵を確認してください。");
         }
 
+        // Resolve global Git aliases without contacting the server or loading project-local configuration.
+        static bool MatchesAlias(string value) => Regex.IsMatch(value,
+            @"\Agit@github-[A-Za-z0-9_-]+:" + Regex.Escape(PathOnGitHub) + @"\.git\z",RegexOptions.IgnoreCase);
+
+        internal static async Task<bool> KnownOrigin(string git,string remote)
+        {
+            if (OurRemote(remote)) return true;
+            if (!MatchesAlias(remote)) return false;
+            var resolved = await Run(git,new[]{"ls-remote","--get-url",Origin});
+            return resolved.Code==0 && string.Equals(resolved.Output,remote,StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static async Task CheckRoute(string git)
+        {
+            var r = await Run(git,new[]{"ls-remote","--get-url",Origin});
+            if (r.Code==0 && (r.Output==Origin || MatchesAlias(r.Output))) return;
+#if SETUP_TEST
+            if (r.Code==0 && Environment.GetEnvironmentVariable("GIT_ALLOW_PROTOCOL")=="file" &&
+                SamePath(r.Output,Path.Combine(Home,"fixture"))) return;
+#endif
+            throw new Exception("Git の設定で取得先が別の場所に変わります。管理者に Git の接続設定を確認してください。");
+        }
+
         public static async Task Access(string git, string command)
         {
+            await CheckRoute(git);
             Pin();
             var r = await Run(git, new[] { "-c", "core.sshCommand=" + command, "ls-remote", "--exit-code", Origin, "refs/heads/" + Branch }, 35);
             if (r.Code != 0 || !Regex.IsMatch(r.Output, @"(?m)^[0-9a-f]{40,64}\s+refs/heads/" + Regex.Escape(Branch) + @"\s*$"))
@@ -400,7 +428,7 @@ namespace VRCProjectSetup
         {
             if (!File.Exists(git) || !ProjectFiles(dir)) return false;
             var r = await Run(git, new[] { "-C", dir, "config", "--local", "--get", "remote.origin.url" });
-            if (r.Code != 0 || !OurRemote(r.Output)) return false;
+            if (r.Code != 0 || !await KnownOrigin(git,r.Output)) return false;
             var branch = await Run(git, new[] { "-C", dir, "symbolic-ref", "--short", "HEAD" });
             return branch.Code == 0 && branch.Output == Branch &&
                 File.ReadAllLines(Path.Combine(dir, "ProjectSettings", "ProjectVersion.txt")).Any(l => l.Trim() == "m_EditorVersion: " + Version);
@@ -425,6 +453,7 @@ namespace VRCProjectSetup
             for (var parent = Directory.GetParent(path); parent != null; parent = parent.Parent)
                 if (Directory.Exists(Path.Combine(parent.FullName, ".git")) || File.Exists(Path.Combine(parent.FullName, ".git")))
                     throw new Exception("別の Git プロジェクトの中には保存できません。別の場所を選んでください。");
+            await CheckRoute(git);
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             Pin();
             // Keep the final target free for a retry when the transfer is interrupted.
@@ -446,7 +475,7 @@ namespace VRCProjectSetup
         static async Task<string> Diagnose(string git,string path)
         {
             var remote=await Run(git,new[] { "-C",path,"config","--local","--get","remote.origin.url" });
-            if (remote.Code!=0 || !OurRemote(remote.Output)) return "取得元が違います。別の空の保存先を選んでください。";
+            if (remote.Code!=0 || !await KnownOrigin(git,remote.Output)) return "取得元が違います。別の空の保存先を選んでください。";
             var branch=await Run(git,new[] { "-C",path,"symbolic-ref","--short","HEAD" });
             if (branch.Code!=0 || branch.Output!=Branch) return "対象のブランチは " + Branch + " です。既存の作業は変更しません。";
             if (!ProjectFiles(path)) return "必要な Unity またはパッケージのファイルが見つかりません。管理者に設定の確認を依頼してください。";

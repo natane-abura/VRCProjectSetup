@@ -225,6 +225,18 @@ namespace VRCProjectSetup
             }
             await Run(git,new[]{"-C",fixture,"add","."});
             await Run(git,new[]{"-C",fixture,"-c","user.name=Test","-c","user.email=test@example.invalid","commit","-qm","fixture"});
+            string alias="git@github-team:"+PathOnGitHub+".git";
+            Assert(!await KnownOrigin(git,alias),"Reject unconfigured SSH alias");
+            await Run(git,new[]{"config","--file",config,"url."+alias+".insteadOf",Origin});
+            await CheckRoute(git);
+            Assert(await KnownOrigin(git,alias),"Accept configured GitHub alias for same project");
+            await Run(git,new[]{"config","--file",config,"--remove-section","url."+alias});
+            string other="https://example.invalid/other.git";
+            await Run(git,new[]{"config","--file",config,"url."+other+".insteadOf",Origin});
+            bool rerouted=false;
+            try { await CheckRoute(git); } catch { rerouted=true; }
+            Assert(rerouted,"Block redirect outside configured GitHub project");
+            await Run(git,new[]{"config","--file",config,"--remove-section","url."+other});
             var configResult=await Run(git,new[]{"config","--file",config,"url."+fixture.Replace((char)92, (char)47)+".insteadOf",Origin});
             Assert(configResult.Code==0,"Local Git redirection");
             string target=Path.Combine(Home,"clone");
