@@ -445,6 +445,11 @@ namespace VRCProjectSetup
             public KeyNotAcceptedException() : base("公開鍵の登録が未確認です。GitHub に登録して再確認してください。暗号化した鍵には ssh-agent が必要です。") { }
         }
 
+        internal sealed class WrongAccountException : Exception
+        {
+            internal WrongAccountException(string message) : base(message) {}
+        }
+
         internal static string Login(Result result)
         {
             // GitHub uses exit code 1 even for a successful SSH greeting.
@@ -462,7 +467,7 @@ namespace VRCProjectSetup
             Pin();
             string actual = Login(await Run(ssh, SshArgs(key).Concat(new[] { "-T", "git@github.com" }).ToArray()));
             if (!actual.Equals(user, StringComparison.OrdinalIgnoreCase))
-                throw new Exception("選択中の鍵は @" + actual + " に登録されています。手順 1 でユーザー名を直すか、手順 3 で @" + user + " の鍵を選んでください。");
+                throw new WrongAccountException("選択中の鍵は @" + actual + " に登録されています。手順 1 でユーザー名を直すか、手順 3 で @" + user + " の鍵を選んでください。");
         }
 
         // Resolve global Git aliases without contacting the server or loading project-local configuration.
@@ -494,7 +499,7 @@ namespace VRCProjectSetup
             Pin();
             var r = await Run(git, new[] { "-c", "core.sshCommand=" + command, "ls-remote", "--exit-code", Origin, "refs/heads/" + Branch }, 35);
             if (r.Code != 0 || !Regex.IsMatch(r.Output, @"(?m)^[0-9a-f]{40,64}\s+refs/heads/" + Regex.Escape(Branch) + @"\s*$"))
-                throw new Exception(Branch + " を読み取れません。招待を承認したか確認し、手順 4 で接続を再確認してください。");
+                throw new Exception(Branch + " を読み取れません。招待を承認してから「アクセスを再確認して次へ」を押してください。");
         }
 
         public static bool OurRemote(string remote)

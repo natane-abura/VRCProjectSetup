@@ -35,6 +35,13 @@ namespace VRCProjectSetup
             Window.Height = Math.Min(Window.Height,area.Height);
             Button("Mode").Click += (s,e) => Mode(!editing);
             Button("Browse").Click += (s,e) => Pick();
+            Button("CopyTarget").Click += (s,e) => {
+                if (Loaded==null) return;
+                try {
+                    Clipboard.SetText(Loaded.ProjectName+"\nhttps://github.com/"+Loaded.Slug+"\nブランチ　"+Loaded.GitHub.Branch+"\nUnity　"+Loaded.UnityVersion);
+                    Status("プロジェクト名、取得先、ブランチ、Unity の版をコピーしました。チーム内でのみ共有してください。");
+                } catch (Exception) { Status("コピーできません。少し待って再度お試しください。",true); }
+            };
             Button("Import").Click += (s,e) => Pick();
             Button("Export").Click += (s,e) => Save(false);
             Button("ExportZip").Click += (s,e) => Save(true);
@@ -135,6 +142,10 @@ namespace VRCProjectSetup
         void Reset()
         {
             Loaded=null;
+            Button("CopyTarget").IsEnabled=false;
+            Label("ConfigHeading").Text="プロジェクト設定";
+            Label("DropHint").Visibility=Visibility.Visible;
+            Button("Browse").Content="設定ファイルを選択";
             needFingerprint=false;
             Box("Expected").Clear();
             Box("Expected").Visibility=Visibility.Collapsed;
@@ -178,6 +189,10 @@ namespace VRCProjectSetup
                 Box("Expected").Visibility=needFingerprint ? Visibility.Visible : Visibility.Collapsed;
                 Label("Fingerprint").Text=needFingerprint ? "管理者から届いた SHA-256 指紋を下に貼り付けてください。" : p.Fingerprint ?? "";
                 Loaded=p;
+                Button("CopyTarget").IsEnabled=true;
+                Label("ConfigHeading").Text="設定を読み込みました";
+                Label("DropHint").Visibility=Visibility.Collapsed;
+                Button("Browse").Content="別の設定を選択";
                 Check("Confirm").IsEnabled=true;
                 Status(needFingerprint ? "指紋が一致してから先へ進めます。" : "接続先を確認してチェックを入れてください。");
             } catch (InvalidDataException ex) { Status(ex.Message,true); }

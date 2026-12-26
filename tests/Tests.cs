@@ -14,18 +14,26 @@ namespace VRCProjectSetup
 {
     internal sealed partial class Wizard
     {
+        string openedTarget, copiedValue;
+
+        Button ButtonFor(string label) => Get<StackPanel>("Card").Children.OfType<WrapPanel>()
+            .SelectMany(row=>row.Children.OfType<Button>()).Single(b=>b.Content.ToString().StartsWith(label,StringComparison.Ordinal));
+        void Press(string label) => ButtonFor(label).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
         internal async Task ExerciseAutomation()
         {
             initial=false;
             state.SetUser("sample-member"); userInput=state.User; state.Profile=true;
-            bool authorized=true, invited=true;
+            bool authorized=true, invited=true, offline=false;
             string account="sample-member";
             int connections=0,checks=0;
-            await CreateKey(FindSsh(FindGit()));
+            int installs=0;
             try {
-                CommandStub=(exe,args,input)=>{
+                Func<string,string[],string,Result> simulate=(exe,args,input)=>{
                     if (args.SequenceEqual(new[]{"--version"})) return new Result { Output="git version 2.50.0" };
+                    if (exe=="winget.exe" && args.SequenceEqual(InstallArguments(true))) {installs++;return new Result{Code=0,Output=""};}
                     if (args.Contains("-T")) {
+                        if (offline) return new Result { Code=255,Output="Connection timed out" };
                         connections++;
                         return authorized ? new Result { Code=1, Output="Hi "+account+"! You've successfully authenticated," } :
                             new Result { Code=255,Output="Permission denied (publickey)." };
@@ -37,8 +45,39 @@ namespace VRCProjectSetup
                     }
                     throw new Exception("Unexpected setup command");
                 };
+                CommandStub=simulate;
                 await Scan();
-                await RunPreparation();
+                step=0;
+                try { await RunSshPreparation(); throw new Exception("SSH ran from profile page"); }
+                catch(InvalidOperationException) { }
+                if(installs!=0 || connections!=0 || File.Exists(NewKey)) throw new Exception("Unexpected side effect");
+                Console.WriteLine("PASS Account page cannot start installation or SSH");
+                done[1]=false; git=null; winget="winget.exe"; step=2;
+                bool blocked=false;
+                try { await RunSshPreparation(); } catch(Exception) { blocked=step==1; }
+                if (!blocked || installs!=0 || connections!=0 || File.Exists(NewKey)) throw new Exception("Missing Git guard");
+                Console.WriteLine("PASS Missing Git blocks SSH even if a stale action is invoked");
+                await InstallGitAndAdvance();
+                if(step!=2 || installs!=1 || !done[1] || connections!=0 || File.Exists(NewKey)) throw new Exception("Incorrect install order");
+                Console.WriteLine("PASS WinGet simulation advances only after Git validation without key creation");
+                CommandStub=null;
+                await CreateKey(FindSsh(FindGit()));
+                var initialKey=PublicLine(NewKey);
+                CommandStub=simulate;
+                await Scan();
+                if(PublicKeyText()!=string.Join(" ",initialKey.Split(' ').Take(2))) throw new Exception("Public clipboard value");
+                Console.WriteLine("PASS Clipboard only includes public algorithm and key, no comments");
+                step=3;
+                OpenKeyForm();
+                if (openedTarget!=KeyPage || copiedValue!=KeyTitle || checkOnReturn) throw new Exception("Key form title");
+                Press("公開鍵をコピー");
+                openedTarget=null;
+                Press("登録ページを開き直す");
+                if (openedTarget!=KeyPage || copiedValue!=PublicKeyText() || !checkOnReturn)
+                    throw new Exception("Reopening form overwrote key");
+                Console.WriteLine("PASS GitHub title first, public body second, registration link leaves clipboard untouched");
+                step=2;
+                await RunSshPreparation();
                 if (step!=5 || !done.Take(5).All(x=>x) || connections!=1 || checks!=1)
                     throw new Exception("Expected automatic advance to clone confirmation");
                 Console.WriteLine("PASS Registered and invited user stops at the project download step");
@@ -51,17 +90,37 @@ namespace VRCProjectSetup
                 try { await ContinueAfterRegistration(); } catch(Exception ex) when (ex.Message.Contains(Branch)) { }
                 if (step!=4 || !done[3] || done[4] || checks!=2) throw new Exception("Expected invite step");
                 Console.WriteLine("PASS SSH success and missing invite leave the correct step active");
+                Draw();
+                Press("招待の依頼文をコピー");
+                if (copiedValue!=InviteText(state.User) || !Get<TextBlock>("Status").Text.Contains("チャット"))
+                    throw new Exception("Invite destination");
+                Press("GitHub の招待を開く");
+                if (openedTarget!=Engine.Page+"/invitations" || !checkInviteOnReturn || copiedValue!=InviteText(state.User))
+                    throw new Exception("Wrong invite page or message");
+                Console.WriteLine("PASS Invite opens current repository without changing request text");
+                offline=true;
+                try { await CheckInvite(); } catch(Exception ex) when (ex.Message.Contains("ネットワーク")) { }
+                if (step!=4 || !state.Connected || done[4]) throw new Exception("Lost key verification");
+                Console.WriteLine("PASS Network outage on invite recheck leaves verified key in place");
+                offline=false;
                 step=3; account="other-member"; bool rejected=false;
                 try { await ContinueAfterRegistration(); } catch(Exception ex) { rejected=ex.Message.Contains("@other-member"); }
                 if (!rejected || done[3] || done[4] || checks!=2) throw new Exception("Wrong login was not stopped");
                 Console.WriteLine("PASS Different SSH identity stops before querying the project");
+                var pending=new TaskCompletionSource<bool>();
+                var waiting=WaitForWork(pending.Task,"test");
+                Get<Button>("StopWaiting").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                try { await waiting; throw new Exception("No pause"); } catch(Exception ex) when(ex.Message.Contains("待機")) { }
+                if (pending.Task.IsCompleted || stopWaiting!=null) throw new Exception("Interrupted operation");
+                pending.SetResult(true);
+                Console.WriteLine("PASS User can stop waiting without killing running downloads or installers");
             } finally {
                 CommandStub=null;
                 File.Delete(NewKey); File.Delete(NewKey+".pub");
             }
         }
 
-        internal void Render(int number, bool complete, int width=1000, int height=700)
+        internal void Render(int number, bool complete, int width=1000, int height=810)
         {
             initial=false;step=number;
             state.User=userInput="sample-member";
@@ -74,6 +133,54 @@ namespace VRCProjectSetup
             opened=complete && number==7;
             for (int i=0;i<done.Length;i++) done[i]=i<number || (complete && i==number);
             Draw();
+            if (!complete && width==1000) {
+                var buttons=Get<StackPanel>("Card").Children.OfType<WrapPanel>()
+                    .SelectMany(row=>row.Children.OfType<Button>()).Select(b=>b.Content.ToString()).ToArray();
+                var labels=string.Join(" | ",buttons);
+                if (number<2 && (labels.Contains("SSH") || labels.Contains("公開鍵"))) throw new Exception("Premature SSH step");
+                if (number==0 && (!labels.Contains("アカウントを確認して次へ") || labels.Contains("WinGet") ||
+                    labels.Contains("セットアップ") || labels.Contains("インストール"))) throw new Exception("Profile actions");
+                if (number==1 && !labels.Contains("WinGet で Git をインストール")) throw new Exception("No installer action");
+                if (number==2 && !labels.Contains("SSH を自動セットアップ")) throw new Exception("Missing SSH setup");
+                if (number==3 && (Array.IndexOf(buttons,"公開鍵をコピー")<=0 || !buttons[0].StartsWith("タイトル"))) throw new Exception("Key order");
+                if (number==4 && (InviteText(state.User).Contains(state.Key) || !InviteText(state.User).Contains("https://github.com/sample-member")))
+                    throw new Exception("Invite clipboard");
+                if (number==5 && !labels.Contains("保存先をコピー")) throw new Exception("Destination clipboard");
+                if (number==6 && !labels.Contains("場所をコピーして VCC を開く")) throw new Exception("VCC clipboard");
+                if (number==7 && !labels.Contains("バージョンをコピー")) throw new Exception("Unity clipboard");
+                if (number==0) {
+                    Press("サインインしてプロフィールを開く");
+                    if (openedTarget!=ProfilePage) throw new Exception("Profile link");
+                    var field=Get<StackPanel>("Card").Children.OfType<TextBox>().Single();
+                    field.Text=ProfilePage;
+                    if (ButtonFor("アカウントを確認").IsEnabled) throw new Exception("Invalid profile URL");
+                    field.Text=state.User;
+                    if (!ButtonFor("アカウントを確認").IsEnabled) throw new Exception("Profile disabled");
+                    Console.WriteLine("PASS Sign-in link and user input validation");
+                }
+                if (number==3) {
+                    var button=ButtonFor("登録ページを開き直す");
+                    if ((string)button.ToolTip!=KeyPage) throw new Exception("Wrong SSH URL");
+                    ((MenuItem)button.ContextMenu.Items[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    if (copiedValue!=KeyPage) throw new Exception("Copy SSH URL");
+                    Console.WriteLine("PASS Right click copies registration URL");
+                }
+                if (number==6) {
+                    Press("場所をコピーして VCC を開く");
+                    if (copiedValue!=state.Destination || openedTarget!=vcc) throw new Exception("VCC target");
+                    Console.WriteLine("PASS Launch VCC with the selected folder copied");
+                }
+                if (number==7) {
+                    Press("バージョンをコピー");
+                    Press("指定版の配布ページを開く");
+                    if (copiedValue!=Engine.Version || openedTarget!="https://unity.com/releases/editor/whats-new/"+Engine.Version)
+                        throw new Exception("Unity target");
+                    Console.WriteLine("PASS Unity download and version match the configuration");
+                }
+                var copyMenu=BuildCopyMenu();
+                if(copyMenu.Items.OfType<MenuItem>().Any(i=>i.Header.ToString().Contains("秘密鍵"))) throw new Exception("Secret clipboard menu");
+                Console.WriteLine("PASS Step "+(number+1)+" button order and copy actions");
+            }
             var root=(FrameworkElement)Window.Content;
             root.Measure(new Size(width,height));
             root.Arrange(new Rect(0,0,width,height));root.UpdateLayout();
@@ -153,6 +260,12 @@ namespace VRCProjectSetup
             using(var z=new System.IO.Compression.ZipArchive(file,System.IO.Compression.ZipArchiveMode.Read)) {
                 Assert(z.Entries.Count==4 && z.GetEntry("VRCProjectSetup.exe")!=null &&
                     z.GetEntry("LICENSE.txt")!=null && z.GetEntry("00_はじめに.txt")!=null,"Private ZIP allowlist");
+                using(var reader=new StreamReader(z.GetEntry("00_はじめに.txt").Open())) {
+                    var guide=reader.ReadToEnd();
+                    Assert(guide.Contains("アカウントを確認して次へ") && guide.IndexOf("WinGet")>0 &&
+                        guide.IndexOf("SSH を自動セットアップ")>guide.IndexOf("WinGet") &&
+                        guide.Contains("ZIP を受け取ったチャット"),"Handoff guide follows the wizard");
+                }
                 using(var entry=z.GetEntry("Project.vrcsetup").Open())
                 using(var data=new MemoryStream()) {
                     entry.CopyTo(data);

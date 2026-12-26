@@ -40,7 +40,8 @@
     <Border DockPanel.Dock="Bottom" Background="White" Padding="28,12,18,12" BorderBrush="#DFE7F3" BorderThickness="0,1,0,0">
       <StackPanel>
         <TextBlock Name="Status" Foreground="#425878" Margin="0,0,0,6"/>
-        <WrapPanel Name="JoinActions"><Button Name="Continue" Style="{StaticResource Main}" IsEnabled="False" Content="このプロジェクトで進む　→"/></WrapPanel>
+        <WrapPanel Name="JoinActions"><Button Name="Continue" Style="{StaticResource Main}" IsEnabled="False" Content="このプロジェクトで進む　→"/>
+          <Button Name="CopyTarget" IsEnabled="False" Content="設定内容をコピー"/></WrapPanel>
         <WrapPanel Name="AdminActions" Visibility="Collapsed">
           <Button Name="ExportZip" Style="{StaticResource Main}" Content="参加者用 ZIP を作る"/>
           <Button Name="Export" Content="設定だけ保存"/>
@@ -53,8 +54,8 @@
         <StackPanel Name="Join">
           <Border CornerRadius="10" Padding="22,17" Background="White" BorderBrush="#B7CCE7" BorderThickness="1">
             <StackPanel>
-              <TextBlock Style="{StaticResource Head}" Text="プロジェクト設定"/>
-              <TextBlock Text="チームから受け取った .vrcsetup をここにドロップするか、ファイルを選んでください。"/>
+              <TextBlock Name="ConfigHeading" Style="{StaticResource Head}" Text="プロジェクト設定"/>
+              <TextBlock Name="DropHint" Text="チームから受け取った .vrcsetup をここにドロップするか、ファイルを選んでください。"/>
               <WrapPanel Margin="0,8,0,0"><Button Name="Browse" Content="設定ファイルを選択"/>
                 <TextBlock Name="FileLabel" Foreground="#536987" VerticalAlignment="Center"/></WrapPanel>
             </StackPanel>
