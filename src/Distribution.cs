@@ -31,7 +31,8 @@ namespace VRCProjectSetup
                             guide.WriteLine("1. 配布元と EXE の署名またはハッシュを確認して ZIP をすべて展開します。");
                             guide.WriteLine("2. VRCProjectSetup.exe を起動し、表示された GitHub の所有者・リポジトリ・ブランチを確認します。");
                             guide.WriteLine("3. 設定が署名されている場合は、別経路で入手した鍵の指紋と照合してください。");
-                            guide.WriteLine("4. 画面の手順で進みます。アカウント登録や鍵の登録は GitHub 公式サイトで行います。");
+                            guide.WriteLine("4. プロフィールからユーザー名を確認し、個人用 PC では「Git・SSH を自動セットアップ」で進めます。");
+                            guide.WriteLine("5. 公開鍵の登録を求められたらアカウントを確認します。ブラウザーから登録した場合はアプリに戻ってください。");
                             guide.WriteLine("不明な点や警告があれば起動を止めて管理者に確認してください。");
                             guide.WriteLine("設定の署名と Windows の EXE 署名は別です。Unity は開いたプロジェクトのコードを実行します。");
                         }

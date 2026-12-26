@@ -86,7 +86,8 @@
       <Border Grid.Row="3" BorderBrush="#DDE4EF" Background="White" BorderThickness="0,1,0,0" Padding="32,16">
         <DockPanel>
           <Button Name="Next" DockPanel.Dock="Right" Background="#145CCE" Foreground="White" BorderBrush="#145CCE" MinWidth="146" Content="次へ　→"/>
-          <Button Name="Back" DockPanel.Dock="Left" Content="←　戻る"/><Grid/>
+          <Button Name="Back" DockPanel.Dock="Left" Content="←　戻る"/>
+          <Button Name="StopWaiting" Visibility="Collapsed" HorizontalAlignment="Center" Content="WinGet の待機をやめる"/>
         </DockPanel>
       </Border>
     </Grid>

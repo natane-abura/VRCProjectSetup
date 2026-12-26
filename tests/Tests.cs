@@ -14,6 +14,53 @@ namespace VRCProjectSetup
 {
     internal sealed partial class Wizard
     {
+        internal async Task ExerciseAutomation()
+        {
+            initial=false;
+            state.SetUser("sample-member"); userInput=state.User; state.Profile=true;
+            bool authorized=true, invited=true;
+            string account="sample-member";
+            int connections=0,checks=0;
+            await CreateKey(FindSsh(FindGit()));
+            try {
+                CommandStub=(exe,args,input)=>{
+                    if (args.SequenceEqual(new[]{"--version"})) return new Result { Output="git version 2.50.0" };
+                    if (args.Contains("-T")) {
+                        connections++;
+                        return authorized ? new Result { Code=1, Output="Hi "+account+"! You've successfully authenticated," } :
+                            new Result { Code=255,Output="Permission denied (publickey)." };
+                    }
+                    if (args.Contains("--get-url")) return new Result { Output=Origin };
+                    if (args.Contains("ls-remote")) {
+                        checks++;
+                        return new Result { Code=invited ? 0 : 2, Output=new string('a',40)+"\trefs/heads/"+Branch };
+                    }
+                    throw new Exception("Unexpected setup command");
+                };
+                await Scan();
+                await RunPreparation();
+                if (step!=5 || !done.Take(5).All(x=>x) || connections!=1 || checks!=1)
+                    throw new Exception("Expected automatic advance to clone confirmation");
+                Console.WriteLine("PASS Registered and invited user stops at the project download step");
+                step=3; authorized=false; checkOnReturn=true;
+                try { await ContinueAfterRegistration(); } catch(KeyNotAcceptedException) { }
+                if (step!=3 || !checkOnReturn || done[3] || done[4] || checks!=1)
+                    throw new Exception("Early return to wizard did not rearm");
+                Console.WriteLine("PASS Returning early from the browser keeps a follow-up check pending");
+                authorized=true; invited=false;
+                try { await ContinueAfterRegistration(); } catch(Exception ex) when (ex.Message.Contains(Branch)) { }
+                if (step!=4 || !done[3] || done[4] || checks!=2) throw new Exception("Expected invite step");
+                Console.WriteLine("PASS SSH success and missing invite leave the correct step active");
+                step=3; account="other-member"; bool rejected=false;
+                try { await ContinueAfterRegistration(); } catch(Exception ex) { rejected=ex.Message.Contains("@other-member"); }
+                if (!rejected || done[3] || done[4] || checks!=2) throw new Exception("Wrong login was not stopped");
+                Console.WriteLine("PASS Different SSH identity stops before querying the project");
+            } finally {
+                CommandStub=null;
+                File.Delete(NewKey); File.Delete(NewKey+".pub");
+            }
+        }
+
         internal void Render(int number, bool complete, int width=1000, int height=700)
         {
             initial=false;step=number;
@@ -21,6 +68,7 @@ namespace VRCProjectSetup
             state.Key=@"C:\Users\Member\.ssh\id_ed25519_vrcsetup";
             ssh=@"C:\Windows\System32\OpenSSH\ssh.exe";
             git=@"C:\Program Files\Git\cmd\git.exe";gitVersion="2.50.0.windows.1";
+            if (number==1 && !complete) { git=null; gitVersion=""; }
             winget="example"; vpm=null; vcc=number==6 && complete?null:"VCC";
             registered=number==7;
             opened=complete && number==7;
@@ -174,8 +222,90 @@ namespace VRCProjectSetup
             }
         }
 
+        static async Task CommandTests()
+        {
+            Assert(ProfilePage=="https://github.com/settings/profile" && NormalizeUser(" @member-demo ")=="member-demo",
+                "Account button returns to profile and accepts handle");
+            Assert(!Username(NormalizeUser("https://github.com/settings/profile")) && !Username(NormalizeUser("https://example.com/member")),
+                "Do not treat settings or external URL as username");
+            int installs=0;
+            try {
+                CommandStub=(exe,args,input)=>{
+                    Assert(exe=="winget.exe" && args.SequenceEqual(new[]{"install","--id","Git.Git","--exact","--source","winget",
+                        "--accept-package-agreements","--accept-source-agreements","--disable-interactivity","--silent","--no-upgrade"}) && input==null,
+                        "WinGet installs exact Git silently without upgrades");
+                    installs++;
+                    return new Result { Code=0, Output="" };
+                };
+                Assert(await EnsureGit("existing",null,()=>null)=="existing" && installs==0,"Existing Git skips WinGet");
+                bool missing=false;
+                try { await EnsureGit(null,null,()=>null); } catch(Exception ex) { missing=ex.Message.Contains("WinGet"); }
+                Assert(missing && installs==0,"Manual fallback if WinGet unavailable");
+                Assert(await EnsureGit(null,"winget.exe",()=>"installed")=="installed" && installs==1,"Fresh installation is detected");
+                bool absent=false;
+                try { await EnsureGit(null,"winget.exe",()=>null); } catch(Exception ex) { absent=ex.Message.Contains("0x00000000"); }
+                Assert(absent,"Exit code alone never marks Git ready");
+                CommandStub=(exe,args,input)=>new Result { Code=unchecked((int)0x80070005),Output="" };
+                bool failed=false;
+                try { await EnsureGit(null,"winget.exe",()=>null); } catch(Exception ex) { failed=ex.Message.Contains("0x80070005"); }
+                Assert(failed,"Installer failure is actionable");
+                Assert(!InstallArguments(false).Contains("--silent"),"No silent VCC change");
+                Assert(!await CliMatches(null,"example"),"Browser registration when CLI missing");
+                bool unregistered=false;
+                try { Login(new Result {Code=255,Output="git@github.com: Permission denied (publickey)."}); }
+                catch (KeyNotAcceptedException) { unregistered=true; }
+                Assert(unregistered,"Only an explicit key denial prompts registration");
+                bool refuse=false;
+                try { Login(new Result {Code=255,Output="Host key verification failed. Permission denied (publickey)."}); }
+                catch (KeyNotAcceptedException) { throw; }
+                catch { refuse=true; }
+                Assert(refuse,"Host key failures never trigger registration");
+            } finally { CommandStub=null; }
+        }
+
+        static async Task RegistrationTests(string ssh,string pub)
+        {
+            string fingerprint=await CheckDedicatedPair(ssh,pub);
+            Assert(fingerprint.StartsWith("SHA256:") && fingerprint.Length==50,"Local key pair and fingerprint confirmed");
+            Assert(await PrepareKey(ssh,NewKey)==NewKey && PublicLine(NewKey)==pub,"Retry keeps dedicated key");
+            bool mismatch=false;
+            try { await CheckDedicatedPair(ssh,"ssh-ed25519 "+new string('A',68)); }
+            catch { mismatch=true; }
+            Assert(mismatch,"Mismatched public key rejected before registration");
+            string derived=(await Run(Path.Combine(Path.GetDirectoryName(ssh),"ssh-keygen.exe"),new[]{"-y","-P","","-f",NewKey})).Output;
+            int posts=0;
+            bool granted=true;
+            string login="second-user";
+            try {
+                CommandStub=(exe,args,input)=>{
+                    if (exe.EndsWith("ssh-keygen.exe")) return new Result{ Code=0, Output=args[0]=="-y" ? derived : "256 "+fingerprint };
+                    if (exe!="gh.exe" || !args.Contains("github.com")) throw new Exception("Unexpected command");
+                    if (args.Contains("user")) return new Result {Code=0,Output=login};
+                    if (!args.Contains("user/keys") || !args.Contains("POST") || !args.Contains("--input")) throw new Exception("Wrong registration request");
+                    Assert(input=="{\"title\":\"VRC Setup PC\",\"key\":\""+string.Join(" ",pub.Split(' ').Take(2))+"\"}",
+                        "Only the validated public body and fixed title are submitted");
+                    posts++;
+                    return new Result {Code=granted?0:1,Output=""};
+                };
+                Assert(!await CliMatches("gh.exe","first-user"),"Different CLI account is not accepted");
+                bool blocked=false;
+                try { await RegisterDedicatedKey("gh.exe",ssh,"first-user",pub,fingerprint); } catch { blocked=true; }
+                Assert(blocked && posts==0,"Wrong account cannot receive a key");
+                login="first-user";
+                blocked=false;
+                try { await RegisterDedicatedKey("gh.exe",ssh,login,pub,"other"); } catch { blocked=true; }
+                Assert(blocked && posts==0,"Changed key cannot be registered");
+                Assert(await RegisterDedicatedKey("gh.exe",ssh,login,pub,fingerprint) && posts==1,
+                    "Single confirmed registration via simulated CLI");
+                granted=false;
+                Assert(!await RegisterDedicatedKey("gh.exe",ssh,login,pub,fingerprint) && posts==2,
+                    "Insufficient CLI permissions allow browser fallback, no retries");
+            } finally { CommandStub=null; }
+        }
+
         static async Task Check()
         {
+            await CommandTests();
             ConfigTests();
             Engine.Select(Sample());
             Assert(Username("member-demo") && !Username("a--x") && !Username("a/../b") && !Username("a;b") && !Username("a@b"), "GitHub names");
@@ -263,7 +393,7 @@ namespace VRCProjectSetup
             try { await Clone(git,target,sshCommand); } catch (Exception ex) { error=ex.Message; }
             Assert(error.Contains(wrong.UnityVersion),"Specific Unity mismatch message");
             Engine.Select(Sample());
-            await CreateKey(ssh);
+            Assert(await PrepareKey(ssh,"")==NewKey,"Prepare SSH using installed OpenSSH");
             var pub=PublicLine(NewKey);
             Assert(pub!=null && pub.StartsWith("ssh-ed25519 "),"Dedicated ephemeral SSH key");
             bool refused=false;
@@ -271,6 +401,7 @@ namespace VRCProjectSetup
             Assert(refused && PublicLine(NewKey)==pub,"Never overwrite an existing key");
             try
             {
+                await RegistrationTests(ssh,pub);
                 File.WriteAllText(Hosts,GithubHost+Environment.NewLine,Encoding.ASCII);
                 var check=await Run(Path.Combine(Path.GetDirectoryName(ssh),"ssh-keygen.exe"),new[]{"-lf",Hosts});
                 Assert(check.Code==0 && check.Output.Contains("SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"), "Published GitHub host fingerprint");
@@ -296,6 +427,15 @@ namespace VRCProjectSetup
                 Task.Run(Check).GetAwaiter().GetResult();
                 var app=new Application();
                 StartTests();
+                var frame=new System.Windows.Threading.DispatcherFrame();
+                Exception failure=null;
+                app.Dispatcher.BeginInvoke(new Action(async ()=>{
+                    try { await new Wizard(true).ExerciseAutomation(); }
+                    catch(Exception ex) { failure=ex; }
+                    finally { frame.Continue=false; }
+                }));
+                System.Windows.Threading.Dispatcher.PushFrame(frame);
+                if(failure!=null) throw failure;
                 var wizard=new Wizard(true);
                 for (int i=0;i<8;i++) wizard.Render(i,false);
                 wizard.Render(7,true);wizard.Render(0,false,840,570);wizard.Render(6,false,840,570);

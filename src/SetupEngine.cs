@@ -86,6 +86,8 @@ namespace VRCProjectSetup
         public static string Origin => "git@github.com:" + PathOnGitHub + ".git";
         public static string Version => Current.UnityVersion;
         public static string Revision => Current.UnityRevision;
+        public const string ProfilePage = "https://github.com/settings/profile";
+        public const string KeyPage = "https://github.com/settings/ssh/new";
         public const string VccSite = "https://vrchat.com/home/download";
         public const string GitSite = "https://git-scm.com/download/win";
         public const string SshHelp = "https://docs.github.com/ja/authentication/connecting-to-github-with-ssh/generating-a-new-ssh-key-and-adding-it-to-the-ssh-agent";
@@ -109,7 +111,7 @@ namespace VRCProjectSetup
             Regex.IsMatch(input, @"\A(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\z");
 
         public static string NormalizeUser(string input) =>
-            Regex.Replace(input.Trim(), @"^https://github\.com/", "", RegexOptions.IgnoreCase).TrimEnd('/');
+            Regex.Replace(input.Trim(), @"^(?:https://github\.com/|@)", "", RegexOptions.IgnoreCase).TrimEnd('/');
 
         public static string Destination(string raw)
         {
@@ -194,6 +196,13 @@ namespace VRCProjectSetup
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"VRChat Creator Companion\CreatorCompanion.exe"));
         }
         public static string FindVpm() => Tool("vpm.exe", Path.Combine(Home, @".dotnet\tools\vpm.exe"));
+        // Only use GitHub CLI from its standard installation, never from the project or download folder.
+        internal static string FindGitHubCli()
+        {
+            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"GitHub CLI\gh.exe");
+            return File.Exists(path) ? path : null;
+        }
+
         public static string FindWinget() => Tool("winget.exe", Path.Combine(Local, @"Microsoft\WindowsApps\winget.exe"));
 
         [DataContract]
@@ -267,8 +276,14 @@ namespace VRCProjectSetup
         internal static string SshCommand(string ssh, string key) =>
             string.Join(" ", new[] { ssh }.Concat(SshArgs(key)).Select(ShellQuote));
 
-        public static async Task<Result> Run(string exe, string[] arguments, int seconds = 20, string cwd = null)
+#if SETUP_TEST
+        internal static Func<string,string[],string,Result> CommandStub;
+#endif
+        public static async Task<Result> Run(string exe, string[] arguments, int seconds = 20, string cwd = null, string input = null)
         {
+#if SETUP_TEST
+            if (CommandStub != null) return CommandStub(exe,arguments,input);
+#endif
             if (string.IsNullOrEmpty(exe)) throw new Exception("必要なアプリが見つかりません。再チェックしてください。");
             var start = new ProcessStartInfo(exe, string.Join(" ", arguments.Select(Quote)))
             {
@@ -285,17 +300,31 @@ namespace VRCProjectSetup
 #endif
             start.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
             start.EnvironmentVariables["LC_ALL"] = "C";
+            if (string.Equals(Path.GetFileName(exe),"gh.exe",StringComparison.OrdinalIgnoreCase)) {
+                foreach (string variable in new[] {"GH_TOKEN","GITHUB_TOKEN","GH_ENTERPRISE_TOKEN","GITHUB_ENTERPRISE_TOKEN","GH_DEBUG"})
+                    start.EnvironmentVariables.Remove(variable);
+                start.EnvironmentVariables["GH_HOST"]="github.com";
+                start.EnvironmentVariables["GH_PROMPT_DISABLED"]="1";
+                start.EnvironmentVariables["GH_NO_UPDATE_NOTIFIER"]="1";
+            }
             using (var p = Process.Start(start))
             {
-                p.StandardInput.Close();
                 var output = p.StandardOutput.ReadToEndAsync();
                 var error = p.StandardError.ReadToEndAsync();
+                using (var stdin=p.StandardInput) {
+                    if (input!=null) await stdin.WriteLineAsync(input).ConfigureAwait(false);
+                }
                 if (!await Task.Run(() => p.WaitForExit(seconds * 1000)).ConfigureAwait(false))
                 {
                     try { p.Kill(); } catch (InvalidOperationException) { }
-                    throw new Exception("応答がありません。通信とインストール状況を確認してから再チェックしてください。");
+                    throw new Exception("応答がありません。関連する処理が続いている可能性があります。終了を確認してから再チェックしてください。");
                 }
-                return new Result { Code = p.ExitCode, Output = (await output.ConfigureAwait(false) + "\n" + await error.ConfigureAwait(false)).Trim() };
+                // A detached installer may keep a redirected handle open after its parent exits.
+                var drains = Task.WhenAll(output,error);
+                if (await Task.WhenAny(drains,Task.Delay(5000)).ConfigureAwait(false)!=drains)
+                    throw new Exception("コマンドの終了を確認できません。処理が続いている場合は完了後に再チェックしてください。");
+                await drains.ConfigureAwait(false);
+                return new Result { Code = p.ExitCode, Output = (output.Result + "\n" + error.Result).Trim() };
             }
         }
 
@@ -343,6 +372,59 @@ namespace VRCProjectSetup
                 throw new Exception("鍵を作れませんでした。保存先の権限と SSH の導入状況を確認してください。");
         }
 
+        internal static async Task<string> PrepareKey(string ssh, string chosen)
+        {
+            if (string.IsNullOrEmpty(ssh)) throw new Exception("SSH クライアントを確認できません。Git for Windows の標準構成を確認してください。");
+            Pin();
+            if (!string.IsNullOrEmpty(chosen) && !SamePath(chosen,NewKey)) {
+                if (PublicLine(chosen)==null) throw new Exception("選択済みの鍵が見つかりません。使用する公開鍵を選び直してください。");
+                return chosen;
+            }
+            if (!File.Exists(NewKey) && !File.Exists(NewKey+".pub")) await CreateKey(ssh);
+            if (PublicLine(NewKey)==null) throw new Exception("既存の専用鍵が不完全です。上書きせず停止しました。使用する .pub を選んでください。");
+            return NewKey;
+        }
+
+        static string KeyBody(string line)
+        {
+            string[] fields=(line ?? "").Trim().Split(' ');
+            if (fields.Length<2 || fields[0]!="ssh-ed25519" ||
+                !Regex.IsMatch(fields[1],@"\A[A-Za-z0-9+/]{68}\z"))
+                throw new Exception("専用の Ed25519 公開鍵を確認できません。");
+            return fields[0]+" "+fields[1];
+        }
+
+        // Only the public value from this wizard's dedicated pair can be sent to the GitHub API.
+        // Match it against the private half locally before offering registration.
+        internal static async Task<string> CheckDedicatedPair(string ssh, string publicLine)
+        {
+            string keygen=Path.Combine(Path.GetDirectoryName(ssh),"ssh-keygen.exe");
+            var read=await Run(keygen,new[]{"-y","-P","","-f",NewKey});
+            if (read.Code!=0 || KeyBody(read.Output)!=KeyBody(publicLine) || PublicLine(NewKey)!=publicLine)
+                throw new Exception("専用鍵の組が一致しません。登録を中止しました。別の公開鍵を選んでください。");
+            var fp=await Run(keygen,new[]{"-l","-E","sha256","-f",NewKey+".pub"});
+            var fingerprint=Regex.Match(fp.Output,@"\bSHA256:[a-zA-Z0-9+/]{43}");
+            if(fp.Code!=0 || !fingerprint.Success) throw new Exception("公開鍵の指紋を確認できません。");
+            return fingerprint.Value;
+        }
+
+        internal static async Task<bool> CliMatches(string cli,string user)
+        {
+            if (string.IsNullOrEmpty(cli) || !Username(user)) return false;
+            var result=await Run(cli,new[]{"api","--hostname","github.com","user","--jq",".login"});
+            return result.Code==0 && string.Equals(result.Output,user,StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static async Task<bool> RegisterDedicatedKey(string cli,string ssh,string user,string publicLine,string fingerprint)
+        {
+            if (await CheckDedicatedPair(ssh,publicLine)!=fingerprint || !await CliMatches(cli,user))
+                throw new Exception("アカウントまたは鍵が変わりました。公開鍵は登録していません。");
+            // The public key body contains only the validated algorithm and Base64 data. Do not send comments.
+            string payload="{\"title\":\"VRC Setup PC\",\"key\":\""+KeyBody(publicLine)+"\"}";
+            var result=await Run(cli,new[]{"api","--hostname","github.com","--method","POST","user/keys","--input","-","--silent"},input:payload);
+            return result.Code==0;
+        }
+
         static void Pin()
         {
             Directory.CreateDirectory(Data);
@@ -358,6 +440,11 @@ namespace VRCProjectSetup
                 File.Move(temp,Hosts);
             } finally { if (File.Exists(temp)) File.Delete(temp); }
         }
+        internal sealed class KeyNotAcceptedException : Exception
+        {
+            public KeyNotAcceptedException() : base("公開鍵の登録が未確認です。GitHub に登録して再確認してください。暗号化した鍵には ssh-agent が必要です。") { }
+        }
+
         internal static string Login(Result result)
         {
             // GitHub uses exit code 1 even for a successful SSH greeting.
@@ -365,8 +452,8 @@ namespace VRCProjectSetup
             if (result.Code == 1 && m.Success) return m.Groups[1].Value;
             if (result.Output.IndexOf("host key", StringComparison.OrdinalIgnoreCase) >= 0)
                 throw new Exception("GitHub のホスト鍵を照合できません。接続を中止しました。統合担当に相談してください。");
-            if (result.Output.IndexOf("Permission denied", StringComparison.OrdinalIgnoreCase) >= 0)
-                throw new Exception("選んだ公開鍵が GitHub に登録されているか確認してください。既存の暗号化鍵は ssh-agent への登録も必要です。");
+            if (result.Code==255 && result.Output.IndexOf("Permission denied (publickey", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw new KeyNotAcceptedException();
             throw new Exception("SSH で GitHub に接続できません。ネットワークや SSH の通信制限を確認してください。");
         }
         public static async Task Authenticate(string ssh, string key, string user)
@@ -375,7 +462,7 @@ namespace VRCProjectSetup
             Pin();
             string actual = Login(await Run(ssh, SshArgs(key).Concat(new[] { "-T", "git@github.com" }).ToArray()));
             if (!actual.Equals(user, StringComparison.OrdinalIgnoreCase))
-                throw new Exception("接続先は @" + actual + " です。手順 1 のアカウントと手順 3 の鍵を確認してください。");
+                throw new Exception("選択中の鍵は @" + actual + " に登録されています。手順 1 でユーザー名を直すか、手順 3 で @" + user + " の鍵を選んでください。");
         }
 
         // Resolve global Git aliases without contacting the server or loading project-local configuration.
@@ -482,11 +569,28 @@ namespace VRCProjectSetup
             return "設定の Unity " + Version + " とプロジェクトの版が一致しません。管理者から新しい設定を受け取ってください。";
         }
 
-        public static async Task Install(bool git)
+        internal static string[] InstallArguments(bool git)
         {
-            var result = await Run(FindWinget(), new[] { "install", "--id", git ? "Git.Git" : "VRChat.CreatorCompanion", "--exact",
-                "--source", "winget", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity" }, 1200);
-            if (result.Code != 0 && (git ? FindGit() : FindVcc()) == null)
+            var args = new[] { "install", "--id", git ? "Git.Git" : "VRChat.CreatorCompanion", "--exact",
+                "--source", "winget", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity" };
+            return git ? args.Concat(new[] {"--silent","--no-upgrade"}).ToArray() : args;
+        }
+
+        internal static async Task<string> EnsureGit(string git, string winget, Func<string> detect)
+        {
+            if (!string.IsNullOrEmpty(git)) return git;
+            if (string.IsNullOrEmpty(winget)) throw new Exception("WinGet が見つかりません。Git の公式ページから導入し、再チェックしてください。");
+            var result=await Run(winget,InstallArguments(true),1200);
+            // A second installer may have completed concurrently. Always verify the actual executable.
+            var path=detect();
+            if (path==null) throw new Exception("Git を確認できません。WinGet の終了コード 0x"+result.Code.ToString("X8")+"。公式ページから導入するか再試行してください。");
+            return path;
+        }
+
+        public static async Task InstallVcc()
+        {
+            var result = await Run(FindWinget(), InstallArguments(false), 1200);
+            if (result.Code != 0 && FindVcc() == null)
                 throw new Exception("自動インストールを完了できません。公式ページから入れて、再チェックしてください。");
         }
     }

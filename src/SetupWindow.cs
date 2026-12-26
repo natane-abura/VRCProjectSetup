@@ -18,9 +18,9 @@ using Color = System.Windows.Media.Color;
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyTitle("VRCProjectSetup")]
 [assembly: AssemblyProduct("VRCProjectSetup")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0.0")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace VRCProjectSetup
 {
@@ -30,7 +30,7 @@ namespace VRCProjectSetup
         static readonly string[] Titles = { "GitHub アカウントを用意する", "Git をインストールする", "この PC で使う SSH 鍵を用意する",
             "公開鍵を GitHub に登録する", "プロジェクトの招待を承認する", "制作データをダウンロードする", "VCC にプロジェクトを追加する", "VCC から Unity を開く" };
         readonly string[] Intro = {
-            "参加する本人のユーザー名を確認します。登録済みの方は、そのまま下の欄に入力してください。",
+            "GitHub のユーザー名が分かれば、Git と SSH の準備までまとめて進められます。",
             "Git は、ほかのメンバーの変更を受け取り、自分の作品を提出するために使います。",
             "SSH 鍵は、GitHub がこの PC からの接続を確認するために使います。既存の鍵も選べます。",
             "登録するのは公開鍵だけです。末尾に .pub が付かない秘密鍵は、この PC から持ち出さないでください。",
@@ -47,6 +47,9 @@ namespace VRCProjectSetup
         string userInput, destinationInput;
         bool registered, opened, installed, busy, initial = true, observing;
         int step;
+        bool checkOnReturn;
+        Task<string> installTask;
+        TaskCompletionSource<bool> stopWaiting;
         T Get<T>(string id) where T : class => Window.FindName(id) as T;
         internal Wizard(bool design = false)
         {
@@ -72,12 +75,17 @@ namespace VRCProjectSetup
                 if ((step == 3 || step == 4) && done[0] && done[2]) await CheckConnection();
             });
             Get<Button>("Back").Click += (o,e) => Go(step - 1);
+            Get<Button>("StopWaiting").Click += (o,e) => stopWaiting?.TrySetResult(true);
             Get<Button>("Next").Click += (o,e) => {
                 if (step == 7 && done.All(x => x)) { Window.Close(); return; }
                 Go(step == 7 ? Array.IndexOf(done, false) : step + 1);
             };
             Window.Closing += (o,e) => {
-                if (busy) { e.Cancel = true; Notice("処理中です。完了まで少しお待ちください。", 0); }
+                if (busy) {
+                    e.Cancel = true;
+                    if (stopWaiting!=null) stopWaiting.TrySetResult(true);
+                    else Notice("処理中です。完了まで少しお待ちください。", 0);
+                }
                 else timer.Stop();
             };
             Window.Loaded += async (o,e) => {
@@ -86,7 +94,13 @@ namespace VRCProjectSetup
                 timer.Start();
             };
             timer.Tick += async (o,e) => await Observe();
-            Window.Activated += async (o,e) => { if (!design && !initial) await Observe(); };
+            Window.Activated += async (o,e) => {
+                if (design || initial || busy) return;
+                if (checkOnReturn && step==3) {
+                    checkOnReturn=false;
+                    await Execute("登録した鍵で SSH 接続を確認しています…",ContinueAfterRegistration);
+                } else await Observe();
+            };
             Draw();
         }
 
@@ -218,6 +232,7 @@ namespace VRCProjectSetup
                 userInput = state.User; destinationInput = state.Destination;
             }
             int missing = Array.IndexOf(done, false);
+            checkOnReturn=false;
             step = missing >= 0 && to > missing ? missing : to;
             Draw();
         }
@@ -272,7 +287,7 @@ namespace VRCProjectSetup
             Get<ScrollViewer>("Scroll").ScrollToTop();
             Notice(done[step] ? "確認できました。「次へ」で進みます。" : "上から順に進めてください。", done[step] ? 1 : 0);
             Page();
-            if (PendingEdit()) Notice("入力後に確認ボタンを押してください。", 0);
+            if (PendingEdit()) Notice(step==0 ? "入力後に自動セットアップを開始するか、アカウントを確認します。" : "入力後に確認ボタンを押してください。", 0);
             SetBusy(busy);
         }
         void Add(UIElement item) => Get<StackPanel>("Card").Children.Add(item);
@@ -289,7 +304,7 @@ namespace VRCProjectSetup
             box.TextChanged += (o,e) => {
                 edit(box.Text);
                 Get<Button>("Next").IsEnabled = done[step] && !PendingEdit();
-                Notice(PendingEdit() ? "入力後に確認ボタンを押してください。" : "保存済みの入力に戻りました。",0);
+                Notice(PendingEdit() ? (step==0 ? "ユーザー名を確認して、自動セットアップを開始できます。" : "入力後に確認ボタンを押してください。") : "保存済みの入力に戻りました。",0);
             };
             Add(box);
             return box;
@@ -324,34 +339,180 @@ namespace VRCProjectSetup
             Clipboard.SetText(value); Notice(message,0);
         }
 
+        async Task ConfirmProfile()
+        {
+            var login=await VerifyProfile(NormalizeUser(userInput));
+            state.SetUser(login);
+            userInput=login;
+            state.Profile=true;
+            await Scan();
+        }
+
+        void Stage(int number,string message)
+        {
+            step=number;
+            Draw();
+            Notice(message,0);
+            Save();
+        }
+
+        void OpenRegistration()
+        {
+            if (keyLine==null || PublicLine(state.Key)!=keyLine)
+                throw new Exception("公開鍵が変更されました。再チェックしてください。");
+            if (MessageBox.Show(Window,"GitHub に @" + state.User + " でサインインしていますか？\n\nこのアカウントに追加する公開鍵をクリップボードにコピーし、GitHub の登録ページを開きます。別のアカウントの場合は先に切り替えてください。",
+                "公開鍵の登録先を確認", MessageBoxButton.OKCancel, MessageBoxImage.Question,MessageBoxResult.Cancel)!=MessageBoxResult.OK) return;
+            Copy(keyLine,"公開鍵をコピーしました。GitHub に登録してからアプリに戻ってください。");
+            checkOnReturn=true;
+            try { Launch(KeyPage); }
+            catch { checkOnReturn=false; throw; }
+        }
+
+        async Task CheckAccessAndAdvance()
+        {
+            Stage(4,"招待済みかどうか確認しています…");
+            state.Allowed=done[4]=false;
+            await Access(git,SshCommand(ssh,state.Key));
+            state.Allowed=done[4]=true;
+            int next=Array.IndexOf(done,false);
+            step=next<0 ? 7 : next;
+        }
+
+        async Task ContinueAfterRegistration()
+        {
+            bool fromBrowser=checkOnReturn;
+            checkOnReturn=false;
+            await Scan();
+            if (!done[0] || !done[1] || !done[2]) {
+                step=Array.IndexOf(done,false);
+                throw new Exception("設定が変更されました。表示された手順をもう一度確認してください。");
+            }
+            try { await CheckConnection(); }
+            catch (KeyNotAcceptedException) {
+                checkOnReturn=fromBrowser;
+                throw;
+            }
+            await CheckAccessAndAdvance();
+        }
+
+        async Task PrepareAutomatically()
+        {
+            checkOnReturn=false;
+            if (step==0) await ConfirmProfile();
+            else await Scan();
+            if (!done[0]) { step=0; throw new Exception("先に GitHub のユーザー名を確認してください。"); }
+            string plan="GitHub　@" + state.User + "\n取得先　" + PathOnGitHub + "  /  " + Branch + "\n\n" +
+                (git==null ? "• WinGet で Git for Windows を導入します。Git と配布元の利用条件に同意して進みます。Windows が許可を求める場合があります。\n" :
+                    "• インストール済みの Git を使います。\n") +
+                (keyLine==null ? "• 専用の SSH 鍵をパスフレーズなしで作ります。共用アカウントでは中止し、手動で暗号化済みの鍵を選んでください。\n" :
+                    "• 選択済みの SSH 鍵を使います。既存の鍵は上書きしません。\n") +
+                "• GitHub への SSH 接続と招待状況を確認します。必要なら GitHub CLI のユーザー名を照合します。公開鍵の登録前に確認があります。";
+            if (MessageBox.Show(Window,plan,"Git と SSH を自動で準備しますか？",MessageBoxButton.OKCancel,
+                MessageBoxImage.Question,MessageBoxResult.Cancel)!=MessageBoxResult.OK) return;
+
+            await RunPreparation();
+        }
+
+        async Task InstallGitIfNeeded()
+        {
+            if (git!=null) return;
+            if (installTask==null || installTask.IsCompleted) {
+                installTask=EnsureGit(git,winget,FindGit);
+                // Observe any error even if the user has stopped waiting.
+                _ = installTask.ContinueWith(t=>{var ignored=t.Exception;},TaskContinuationOptions.OnlyOnFaulted);
+            }
+            stopWaiting=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Get<Button>("StopWaiting").Visibility=Visibility.Visible;
+            try {
+                if (await Task.WhenAny(installTask,stopWaiting.Task)!=installTask)
+                    throw new Exception("自動処理を停止しました。WinGet はバックグラウンドで続く場合があります。導入後に再チェックしてください。");
+                await installTask;
+            } finally {
+                Get<Button>("StopWaiting").Visibility=Visibility.Collapsed;
+                stopWaiting=null;
+            }
+        }
+
+        async Task RunPreparation()
+        {
+            Stage(1,git==null ? "WinGet で Git をインストールしています。Windows の確認画面があれば対応してください…" : "Git を確認しています…");
+            await InstallGitIfNeeded();
+            await Scan();
+            if (!done[1]) throw new Exception("Git または Git LFS の状態を確認してください。");
+            Stage(2,"SSH クライアントを確認し、接続用の鍵を準備しています…");
+            var key=await PrepareKey(ssh,state.Key);
+            state.SetKey(key,PublicLine(key));
+            await Scan();
+            if (!done[2]) throw new Exception("SSH 鍵を確認できません。鍵を選択してください。");
+
+            Stage(3,"GitHub に登録済みかどうか確認しています…");
+            try { await CheckConnection(); }
+            catch (KeyNotAcceptedException) {
+                if (!SamePath(state.Key,NewKey))
+                    throw new Exception("既存鍵が未登録の場合は下のボタンで登録できます。登録済みの暗号化鍵は ssh-agent へ追加し、接続を再確認してください。");
+                string fingerprint=await CheckDedicatedPair(ssh,keyLine);
+                string cli=FindGitHubCli();
+                bool canRegister=false;
+                if (cli!=null) {
+                    Notice("GitHub CLI でアカウントを照合しています…",0);
+                    try { canRegister=await CliMatches(cli,state.User); }
+                    catch (Exception) { /* Registration in the browser remains available. */ }
+                }
+                if (canRegister) {
+                    var answer=MessageBox.Show(Window,"@" + state.User + " にこの PC の公開鍵を追加しますか？\n\n"+fingerprint+
+                        "\n\n「はい」で GitHub CLI を使って登録します。\n「いいえ」で公開鍵をコピーしてブラウザーを開きます。",
+                        "SSH 公開鍵を登録",MessageBoxButton.YesNoCancel,MessageBoxImage.Question,MessageBoxResult.Cancel);
+                    if (answer==MessageBoxResult.Cancel) return;
+                    if (answer==MessageBoxResult.Yes) {
+                        Notice("GitHub CLI で公開鍵を登録しています…",0);
+                        bool submitted=await RegisterDedicatedKey(cli,ssh,state.User,keyLine,fingerprint);
+                        // Recheck the SSH greeting even on an ambiguous CLI failure. Never repeat a POST here.
+                        try { await ContinueAfterRegistration(); }
+                        catch (KeyNotAcceptedException) when (!submitted) {
+                            Notice("GitHub CLI で登録を確認できません。ブラウザーで登録できます。",2);
+                            OpenRegistration();
+                        }
+                        return;
+                    }
+                }
+                OpenRegistration();
+                return;
+            }
+            await CheckAccessAndAdvance();
+        }
+
+        void AutoButton(Panel row) =>
+            TaskButton(row,"Git・SSH を自動セットアップ","アカウントと PC の状態を確認しています…",PrepareAutomatically);
+
         void Page()
         {
             switch (step)
             {
                 case 0:
-                    Note("1　アカウントを作るか、サインインします。",true);
+                    Note("1　自分の GitHub プロフィールを開きます。",true);
                     var start=Row();
                     Link(start,"GitHub に新規登録","https://github.com/signup");
-                    Link(start,"サインイン","https://github.com/login");
+                    Link(start,"サインインしてプロフィールを開く",ProfilePage);
                     Add(new Border { Height=1, Background=Paint("#E3E9F2"), Margin=new Thickness(0,12,0,6) });
                     Note("2　GitHub のユーザー名",true);
-                    Note("プロフィールの URL が github.com/example の場合は example と入力します。");
+                    Note("例　example、@example または https://github.com/example");
                     Input(userInput, value => userInput=value);
-                    TaskButton(Row(),"アカウントを確認","GitHub に公開プロフィールを確認しています…",async () => {
-                        var login = await VerifyProfile(NormalizeUser(userInput));
-                        state.SetUser(login); userInput=login; state.Profile=true; await Scan();
-                    });
-                    Hint("パスワードや確認コードは GitHub の公式ページだけに入力してください。");
-                    Notice(done[0] ? "@" + state.User + " のプロフィールを確認済みです。" : "すでに登録済みなら、ユーザー名の入力から始められます。",done[0]?1:0);
+                    var actions=Row();
+                    AutoButton(actions);
+                    ActionButton(actions,"アカウント確認のみ",async () => await Execute("GitHub に公開プロフィールを確認しています…",ConfirmProfile));
+                    Hint("既存の暗号化鍵を選ぶ場合は「アカウント確認のみ」で個別に進めます。パスワードや認証コードは GitHub 上で入力してください。");
+                    Notice(done[0] ? "@" + state.User + " のプロフィールを確認済みです。" : "自動セットアップでは変更内容を確認してから処理を始めます。",done[0]?1:0);
                     break;
                 case 1:
-                    if (gitVersion != "" && !done[1]) {
+                    if ((done[1] || (git==null && winget!=null)) && !done[3]) AutoButton(Row());
+                    if (!string.IsNullOrEmpty(gitVersion) && !done[1]) {
                         Note("Git LFS が必要です。Git LFS をインストールして、初期設定を行ってから再チェックしてください。",true);
                         Link(Row(),"Git LFS の導入手順","https://git-lfs.com/",true);
                     } else InstallCard(true);
-                    Hint("Git for Windows には SSH も含まれます。インストール画面が表示された場合、通常は初期設定のまま進められます。");
+                    Hint("Git for Windows に同梱されている SSH も使用できます。導入済みの Git は更新しません。");
                     break;
                 case 2:
+                    if (ssh!=null && !done[3]) AutoButton(Row());
                     Note(ssh == null ? "SSH が見つかりません" : "SSH を利用できます",true);
                     if (ssh != null) Note(ssh);
                     if (ssh == null) {
@@ -380,9 +541,12 @@ namespace VRCProjectSetup
                             var dialog = new Microsoft.Win32.OpenFileDialog { Filter="SSH 公開鍵 (*.pub)|*.pub", InitialDirectory=Path.Combine(Home,".ssh") };
                             if (dialog.ShowDialog(Window)!=true || !dialog.FileName.EndsWith(".pub",StringComparison.OrdinalIgnoreCase)) return;
                             string key=dialog.FileName.Substring(0,dialog.FileName.Length-4);
-                            string pub=PublicLine(key);
-                            if (pub==null) throw new Exception("対応する秘密鍵と公開鍵の組を確認してください。");
-                            await Execute("公開鍵を確認しています…",async ()=>{state.SetKey(key,pub);await Scan();});
+                            await Execute("公開鍵を確認しています…",async ()=>{
+                                string pub=PublicLine(key);
+                                if (pub==null) throw new Exception("対応する秘密鍵と公開鍵の組を確認してください。");
+                                state.SetKey(key,pub);
+                                await Scan();
+                            });
                         });
                         if(!done[2])Notice(File.Exists(NewKey) || File.Exists(NewKey+".pub") ? "既存の鍵を上書きしません。利用可能な公開鍵を選んでください。" : "個人用 PC で初めて使う方は「専用の鍵を作る」を選択します。",0);
                     }
@@ -390,13 +554,15 @@ namespace VRCProjectSetup
                     Help("暗号化した鍵を作る手順",SshHelp);
                     break;
                 case 3:
-                    Note("1　公開鍵をコピーして GitHub に貼り付けます。",true);
+                    if (!done[3] && !checkOnReturn && SamePath(state.Key,NewKey) && FindGitHubCli()!=null)
+                        AutoButton(Row());
+                    Note(checkOnReturn ? "1　コピー済みの公開鍵を GitHub の Key 欄に貼り付けます。" : "1　公開鍵を GitHub に登録します。",true);
                     var keys=Row();
                     ActionButton(keys,"公開鍵をコピー",()=>Copy(keyLine,"公開鍵をコピーしました。GitHub の「Key」欄に貼り付けてください。"));
-                    Link(keys,"SSH 鍵の登録ページ","https://github.com/settings/ssh/new");
+                    ActionButton(keys,"コピーして登録ページを開く　↗",OpenRegistration);
                     Note("Title に「VRC Setup PC」、Key type に「Authentication Key」を指定し、Key に貼り付けて「Add SSH key」を押します。");
-                    Note("2　登録後、ここで本人の接続を確認します。",true);
-                    TaskButton(Row(),"SSH 接続を確認","GitHub と SSH で接続しています…", CheckConnection);
+                    Note("2　登録したらアプリに戻ります。自動確認が始まらない場合は下のボタンを押します。",true);
+                    TaskButton(Row(),"SSH 接続と招待を確認","GitHub と SSH で接続しています…", ContinueAfterRegistration);
                     Hint("登録済みの鍵を使う場合は、接続確認から進められます。同じ鍵を何度も登録する必要はありません。");
                     Help("登録した鍵の一覧","https://github.com/settings/keys");
                     Notice(done[3] ? "@"+state.User+" での SSH 認証を確認済みです。" :
@@ -408,7 +574,10 @@ namespace VRCProjectSetup
                     ActionButton(invite,"招待の依頼文をコピー",()=>Copy("GitHub のユーザー名は「"+state.User+"」です。プロジェクトへの招待をお願いします。","依頼文をコピーしました。統合担当に送ってください。"));
                     Link(invite,"招待を開く",Engine.Page+"/invitations");
                     Note("招待画面で「Accept invitation」を押したら、この画面に戻ります。");
-                    TaskButton(Row(),"アクセスを確認","プロジェクトの "+Branch+" を読み取れるか確認しています…", CheckConnection);
+                    TaskButton(Row(),"アクセスを確認","プロジェクトの "+Branch+" を読み取れるか確認しています…",async()=>{
+                        await CheckConnection();
+                        step=done[5] ? (done[6] ? 7 : 6) : 5;
+                    });
                     Hint("ページが見つからない場合はログイン中のアカウントを確認してください。招待がまだ届いていなければ統合担当に連絡し、あとでここから再開できます。");
                     Help("リポジトリを開く",Engine.Page);
                     if(done[4]) Notice("SSH で "+Branch+" を読み取れることを確認済みです。",1);
@@ -496,12 +665,12 @@ namespace VRCProjectSetup
             {
                 if(winget!=null)
                 {
-                    Note("Windows のインストール機能を使います。管理者の許可を求められたら発行元を確認してください。");
-                    ActionButton(Row(),product+" を入れる", async () => {
+                    Note(isGit ? "自動セットアップでは WinGet で Git を導入し、続けて SSH を準備します。" : "Windows のインストール機能を使います。管理者の許可を求められたら発行元を確認してください。");
+                    ActionButton(Row(),isGit ? "WinGet で Git だけを導入" : product+" を入れる", async () => {
                         if (MessageBox.Show(Window,product+" と WinGet 配布元の利用条件に同意して、インストールを開始しますか？",
                             "インストールの確認",MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
-                        await Execute("インストールしています…",async()=>{await Install(isGit);await Scan();});
-                    },true);
+                        await Execute("インストールしています…",async()=>{if (isGit) await InstallGitIfNeeded(); else await InstallVcc(); await Scan();});
+                    },!isGit);
                 }
                 else Note("公式ページからダウンロードし、インストーラーを実行してください。");
                 Notice("インストールが終わったら、この画面で検出結果を確認します。",0);

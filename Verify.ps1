@@ -16,7 +16,7 @@ function Test-PublicContent([string]$Label,[string]$Data) {
       '(?i)https?://[^/\s]+:[^/\s]+@',
       '(?i)\b[A-Z]:[\\/]Users[\\/](?!Member\b)[^\\/\s]+',
       '(?i)git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',
-      '(?i)https://github\.com/(?!natane-abura/VRCProjectSetup(?:\b|$)|settings/ssh|settings/keys)[\w.-]+/[\w.-]+',
+      '(?i)https://github\.com/(?!natane-abura/VRCProjectSetup(?:\b|$)|settings/(?:profile|ssh/new|keys)(?![a-z0-9_./-]))[a-z0-9_.-]+/[a-z0-9_.-]+',
       '(?i)https://(?:raw\.githubusercontent\.com|api\.github\.com/repos)/',
       '(?i)"(?:owner|repository)"\s*:\s*"(?!example"|SampleWorld")[^"]+'
     )
